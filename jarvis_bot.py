@@ -7,9 +7,13 @@ import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from datetime import datetime
 from groq import Groq
-from telegram import Update, ChatPermissions, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import (
+    Update, ChatPermissions, InlineKeyboardButton, InlineKeyboardMarkup,
+    BusinessConnection
+)
 from telegram.ext import (
-    Application, CommandHandler, MessageHandler, ChatMemberHandler, ContextTypes, filters, CallbackQueryHandler
+    Application, CommandHandler, MessageHandler, ChatMemberHandler,
+    ContextTypes, filters, CallbackQueryHandler, BusinessConnectionHandler
 )
 
 # ==================== ⚠️ تنظیمات ====================
@@ -33,11 +37,11 @@ DB_PATH = "jarvis.db"
 GIF_WARN = "https://media.giphy.com/media/l41Yf04O28F8Z0jBK/giphy.gif"
 GIF_MUTE = "https://media.giphy.com/media/3o7abKhOpu0NwenH3O/giphy.gif"
 GIF_INTRO = "https://media.giphy.com/media/26tn33aiTi1jkl6H6/giphy.gif"
-GIF_HELP = "https://media.giphy.com/media/l0HlvtIPzPdt2usKs/giphy.gif" 
+GIF_HELP = "https://media.giphy.com/media/l0HlvtIPzPdt2usKs/giphy.gif"
 GIF_SECRETARY = "https://media.giphy.com/media/3o7TKSjRrfIPjeiVyM/giphy.gif"
 
 # گیف‌های مودها
-GIF_RUDE_ON = "https://media.giphy.com/media/3o7abKhOpu0NwenH3O/giphy.gif" 
+GIF_RUDE_ON = "https://media.giphy.com/media/3o7abKhOpu0NwenH3O/giphy.gif"
 GIF_RUDE_OFF = "https://media.giphy.com/media/l0MYB8Ory7Hqefo9a/giphy.gif"
 GIF_LOVE_ON = "https://media.giphy.com/media/26BRv0ThflsHCqDrG/giphy.gif"
 GIF_LOVE_OFF = "https://media.giphy.com/media/l41Yh1DqxJkO5W9aM/giphy.gif"
@@ -70,6 +74,14 @@ def init_db():
     c.execute("""CREATE TABLE IF NOT EXISTS message_stats (chat_id INTEGER, user_id INTEGER, count INTEGER, PRIMARY KEY (chat_id, user_id))""")
     c.execute("""CREATE TABLE IF NOT EXISTS ads (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, category TEXT, title TEXT, description TEXT, date TEXT)""")
     c.execute("""CREATE TABLE IF NOT EXISTS group_messages (id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER, user_name TEXT, text TEXT)""")
+    # 🆕 جدول تنظیمات منشی (Business)
+    c.execute("""CREATE TABLE IF NOT EXISTS secretary_settings (
+        user_id INTEGER PRIMARY KEY,
+        enabled INTEGER DEFAULT 1,
+        ai_reply INTEGER DEFAULT 1,
+        forward_to_owner INTEGER DEFAULT 1,
+        auto_reply_text TEXT DEFAULT ''
+    )""")
     conn.commit()
     conn.close()
 
@@ -140,6 +152,27 @@ def get_bio(user_id):
 def set_bio_db(user_id, text):
     conn = sqlite3.connect(DB_PATH); c = conn.cursor()
     c.execute("INSERT OR REPLACE INTO bios (user_id, bio_text) VALUES (?, ?)", (user_id, text))
+    conn.commit(); conn.close()
+
+# 🆕 توابع منشی
+def get_secretary_setting(user_id, column):
+    conn = sqlite3.connect(DB_PATH); c = conn.cursor()
+    c.execute(f"SELECT {column} FROM secretary_settings WHERE user_id=?", (user_id,))
+    r = c.fetchone(); conn.close()
+    return r[0] if r else None
+
+def set_secretary_setting(user_id, column, value):
+    conn = sqlite3.connect(DB_PATH); c = conn.cursor()
+    c.execute(
+        f"INSERT INTO secretary_settings (user_id, {column}) VALUES (?, ?) "
+        f"ON CONFLICT(user_id) DO UPDATE SET {column}=excluded.{column}",
+        (user_id, value)
+    )
+    conn.commit(); conn.close()
+
+def ensure_secretary_row(user_id):
+    conn = sqlite3.connect(DB_PATH); c = conn.cursor()
+    c.execute("INSERT OR IGNORE INTO secretary_settings (user_id) VALUES (?)", (user_id,))
     conn.commit(); conn.close()
 
 # ==================== توابع کمکی ====================
@@ -233,21 +266,21 @@ async def analyze_group(update: Update, context: ContextTypes.DEFAULT_TYPE):
     limit = 100
     if len(text_parts) > 2 and text_parts[2].isdigit():
         limit = int(text_parts[2])
-    
+
     await msg.reply_text(f"⏳ در حال تحلیل {limit} پیام اخیر گروه... (چند لحظه صبر کنید)")
-    
+
     try:
         conn = sqlite3.connect(DB_PATH); c = conn.cursor()
         c.execute("SELECT user_name, text FROM group_messages WHERE chat_id=? ORDER BY id DESC LIMIT ?", (msg.chat_id, limit))
         rows = c.fetchall()
         conn.close()
-        
+
         if not rows:
             await msg.reply_text("❌ هنوز پیامی برای تحلیل ذخیره نشده. (ربات از زمان روشن شدنش پیام‌ها رو ذخیره می‌کنه).")
             return
-            
+
         messages = [f"{row[0]}: {row[1]}" for row in rows]
-        messages.reverse() 
+        messages.reverse()
         chat_text = "\n".join(messages)
 
         prompt = (
@@ -266,10 +299,10 @@ async def analyze_group(update: Update, context: ContextTypes.DEFAULT_TYPE):
             messages=[{"role": "system", "content": "تو یک تحلیل‌گر هوشمند و دقیق هستی."}, {"role": "user", "content": prompt}],
             model=target_model,
         )
-        
+
         analysis = res.choices[0].message.content
         await msg.reply_text(f"📊 تحلیل گروه (بر اساس {len(rows)} پیام):\n\n{analysis}")
-        
+
     except Exception as e:
         logger.error(f"Analysis error: {e}")
         await msg.reply_text(f"❌ خطا در تحلیل گروه:\n`{str(e)}`", parse_mode="Markdown")
@@ -308,7 +341,9 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "کلمه `جارویس` رو بنویس یا روی پیام من ریپلای کن.\n"
         "اگر روی یه پیام ریپلای کنی و بگی `جارویس این چی میگه`، تحلیلش می‌کنم!\n\n"
         "💼 **چت خصوصی:**\n"
-        "با `/start` می‌تونی پیام به مدیر بفرستی یا با من چت کنی."
+        "با `/start` می‌تونی پیام به مدیر بفرستی یا با من چت کنی.\n\n"
+        "📬 **منشی هوشمند (Business):**\n"
+        "با `/secretary` تنظیمات منشی رو مدیریت کن."
     )
     try:
         await msg.reply_animation(animation=GIF_HELP, caption=help_text, parse_mode="Markdown")
@@ -351,12 +386,12 @@ async def ai_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_cooldowns[user_id] = current_time
     try:
         await context.bot.send_chat_action(chat_id=msg.chat_id, action="typing")
-        
+
         user_text = msg.text.replace("جارویس", "").strip().lower()
         if not user_text and not is_reply_to_bot and not msg.reply_to_message:
             await msg.reply_text("بله؟ چه سوالی داری؟")
             return
-            
+
         creator_keywords = ["سازنده", "کی ساختت", "کی ساخته", "صاحبت", "مالک", "توسعه دهنده", "توسعه‌دهنده", "برنامه نویس", "برنامه‌نویس", "کی درستت کرده"]
         if any(keyword in user_text for keyword in creator_keywords):
             await msg.reply_text(
@@ -364,9 +399,8 @@ async def ai_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "🌐 سایتشون:\namirds.ir\n\n🎵 سایت موزیک:\nopenmusic.amirds.ir", parse_mode="Markdown")
             return
 
-        # خواندن حالت گروه از دیتابیس
         current_mode = get_setting(msg.chat_id, "current_mode") or "normal"
-        
+
         base_prompt = "تو یک دستیار هوشمند به نام جارویس هستی. "
         if current_mode == "rude":
             system_prompt = base_prompt + (
@@ -385,8 +419,7 @@ async def ai_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "قانون مهم: تحت هیچ شرایطی خودت را به سازنده‌ات نسبت نده. "
                 "جواب‌هایت باید کوتاه، مفید، دوستانه و همراه با ایموجی باشد."
             )
-        
-        # 🚨 قابلیت تحلیل پیام ریپلای شده
+
         messages_payload = []
         if msg.reply_to_message and (not is_reply_to_bot or "چی میگه" in user_text or "منظورش" in user_text):
             replied_text = msg.reply_to_message.text or msg.reply_to_message.caption
@@ -415,35 +448,35 @@ async def mode_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await is_admin(msg.chat_id, msg.from_user.id, context):
         await msg.reply_text("❌ فقط ادمین‌ها می‌تونن مود رو تغییر بدن.")
         return
-    
+
     text = msg.text.strip().lower()
-    
+
     if text == "خشن مود فعال":
         set_setting(msg.chat_id, "current_mode", "rude")
         await msg.reply_animation(
-            animation=GIF_RUDE_ON, 
-            caption="👺 **خشن مود فعال شد!**\n\nاز این لحظه، با کسی شوخی ندارم. هر کی هر چی گفت، جواب تند و تلخش رو می‌شنوه. بهتره مراقب حرف زدنت باشی! 😈", 
+            animation=GIF_RUDE_ON,
+            caption="👺 **خشن مود فعال شد!**\n\nاز این لحظه، با کسی شوخی ندارم. هر کی هر چی گفت، جواب تند و تلخش رو می‌شنوه. بهتره مراقب حرف زدنت باشی! 😈",
             parse_mode="Markdown"
         )
     elif text == "خشن مود خاموش" or text == "حالت عادی":
         set_setting(msg.chat_id, "current_mode", "normal")
         await msg.reply_animation(
-            animation=GIF_RUDE_OFF, 
-            caption="😌 **خشن مود خاموش شد!**\n\nرفتم تو حالت عادی. دیگه تیکه نمی‌ندازم و مثل یه رفیق خوب باهاتون رفتار می‌کنم. 😇", 
+            animation=GIF_RUDE_OFF,
+            caption="😌 **خشن مود خاموش شد!**\n\nرفتم تو حالت عادی. دیگه تیکه نمی‌ندازم و مثل یه رفیق خوب باهاتون رفتار می‌کنم. 😇",
             parse_mode="Markdown"
         )
     elif text == "عاشقی مود فعال":
         set_setting(msg.chat_id, "current_mode", "love")
         await msg.reply_animation(
-            animation=GIF_LOVE_ON, 
-            caption="🥰 **عاشقی مود فعال شد!**\n\nقلبم برای شما می‌تپه! از الان با کلی احساس و عشق باهاتون حرف می‌زنم. بیاید بغلم! 💖", 
+            animation=GIF_LOVE_ON,
+            caption="🥰 **عاشقی مود فعال شد!**\n\nقلبم برای شما می‌تپه! از الان با کلی احساس و عشق باهاتون حرف می‌زنم. بیاید بغلم! 💖",
             parse_mode="Markdown"
         )
     elif text == "عاشقی مود خاموش":
         set_setting(msg.chat_id, "current_mode", "normal")
         await msg.reply_animation(
-            animation=GIF_LOVE_OFF, 
-            caption="💔 **عاشقی مود خاموش شد!**\n\nدلم گرفت... ولی باشه، برمی‌گردم به همون حالت عادی و دوستانه. 🥺", 
+            animation=GIF_LOVE_OFF,
+            caption="💔 **عاشقی مود خاموش شد!**\n\nدلم گرفت... ولی باشه، برمی‌گردم به همون حالت عادی و دوستانه. 🥺",
             parse_mode="Markdown"
         )
 
@@ -459,6 +492,7 @@ async def start_private(update: Update, context: ContextTypes.DEFAULT_TYPE):
         [InlineKeyboardButton("📢 ثبت آگهی", callback_data="priv_add_ad")],
         [InlineKeyboardButton("📋 مشاهده آگهی‌ها", callback_data="priv_view_ads")],
         [InlineKeyboardButton("✍️ ساخت پرامپت", callback_data="priv_prompt")],
+        [InlineKeyboardButton("📬 تنظیمات منشی هوشمند", callback_data="priv_secretary")],
         [InlineKeyboardButton("🌐 سایت من", url="https://amirds.ir"), InlineKeyboardButton("🎵 سایت موزیک", url="https://openmusic.amirds.ir/")],
         [InlineKeyboardButton("📜 راهنما", callback_data="priv_help")],
     ]
@@ -507,6 +541,27 @@ async def private_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif data == "priv_prompt":
         await context.bot.send_message(chat_id=user_id, text="✍️ توضیح بده چه پرامپتی می‌خوای؟")
         context.user_data.clear(); context.user_data['waiting_for_prompt'] = True
+    elif data == "priv_secretary":
+        # 🆕 دکمه تنظیمات منشی
+        ensure_secretary_row(user_id)
+        enabled = get_secretary_setting(user_id, "enabled")
+        ai_reply = get_secretary_setting(user_id, "ai_reply")
+        forward_to_owner = get_secretary_setting(user_id, "forward_to_owner")
+        text = (
+            "⚙️ **تنظیمات منشی هوشمند جارویس**\n\n"
+            "وضعیت فعلی:\n"
+            f"• فعال بودن منشی: {'✅' if enabled else '❌'}\n"
+            f"• جواب خودکار با AI: {'✅' if ai_reply else '❌'}\n"
+            f"• فوروارد پیام‌ها به من: {'✅' if forward_to_owner else '❌'}\n\n"
+            "👇 روی دکمه‌ها بزن تا تغییر کنن:"
+        )
+        keyboard = [
+            [InlineKeyboardButton(f"{'🟢' if enabled else '🔴'} فعال/غیرفعال منشی", callback_data="sec_toggle_enabled")],
+            [InlineKeyboardButton(f"{'🟢' if ai_reply else '🔴'} جواب AI", callback_data="sec_toggle_ai")],
+            [InlineKeyboardButton(f"{'🟢' if forward_to_owner else '🔴'} فوروارد به من", callback_data="sec_toggle_forward")],
+            [InlineKeyboardButton("🔙 بازگشت", callback_data="priv_back")],
+        ]
+        await context.bot.send_message(chat_id=user_id, text=text, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown")
     elif data == "priv_back":
         welcome_text = "👇 یکی از گزینه‌های زیر رو انتخاب کن:"
         keyboard = [
@@ -516,12 +571,13 @@ async def private_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
             [InlineKeyboardButton("📢 ثبت آگهی", callback_data="priv_add_ad")],
             [InlineKeyboardButton("📋 مشاهده آگهی‌ها", callback_data="priv_view_ads")],
             [InlineKeyboardButton("✍️ ساخت پرامپت", callback_data="priv_prompt")],
+            [InlineKeyboardButton("📬 تنظیمات منشی هوشمند", callback_data="priv_secretary")],
             [InlineKeyboardButton("🌐 سایت من", url="https://amirds.ir"), InlineKeyboardButton("🎵 سایت موزیک", url="https://openmusic.amirds.ir/")],
             [InlineKeyboardButton("📜 راهنما", callback_data="priv_help")],
         ]
         await context.bot.send_message(chat_id=user_id, text=welcome_text, reply_markup=InlineKeyboardMarkup(keyboard))
     elif data == "priv_help":
-        await context.bot.send_message(chat_id=user_id, text="📜 راهنما:\n• چت با هوش مصنوعی\n• ارسال پیام به امیر\n• ثبت آگهی\n• ساخت پرامپت\nبرای بازگشت /start")
+        await context.bot.send_message(chat_id=user_id, text="📜 راهنما:\n• چت با هوش مصنوعی\n• ارسال پیام به امیر\n• ثبت آگهی\n• ساخت پرامپت\n• تنظیمات منشی هوشمند\nبرای بازگشت /start")
 
 async def private_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.message; user_id = msg.from_user.id
@@ -546,7 +602,7 @@ async def private_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
         try:
             await context.bot.send_chat_action(chat_id=msg.chat_id, action="typing")
             res = client_ai.chat.completions.create(
-                messages=[{"role": "system", "content": "تو یک مهندس پرامپت حرفه‌ای هستی. درخواست کاربر را به یک پرامپت دقیق و ساختاریافته تبدیل کن."}, {"role": "user", "content": msg.text}], 
+                messages=[{"role": "system", "content": "تو یک مهندس پرامپت حرفه‌ای هستی. درخواست کاربر را به یک پرامپت دقیق و ساختاریافته تبدیل کن."}, {"role": "user", "content": msg.text}],
                 model="openai/gpt-oss-120b"
             )
             await msg.reply_text(f"✨ **پرامپت شما:**\n\n{res.choices[0].message.content}")
@@ -558,7 +614,7 @@ async def private_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
         try:
             await context.bot.send_chat_action(chat_id=msg.chat_id, action="typing")
             res = client_ai.chat.completions.create(
-                messages=[{"role": "system", "content": "تو یک دستیار هوشمند به نام جارویس هستی."}, {"role": "user", "content": msg.text}], 
+                messages=[{"role": "system", "content": "تو یک دستیار هوشمند به نام جارویس هستی."}, {"role": "user", "content": msg.text}],
                 model="openai/gpt-oss-120b"
             )
             await msg.reply_text(res.choices[0].message.content)
@@ -568,22 +624,205 @@ async def private_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
     else:
         await msg.reply_text("سلام! برای استفاده از منوی ربات دستور /start رو بزن. اگرم می‌خوای پیامت به امیر برسه، دکمه «ارسال پیام به امیر» رو بزن.")
 
+# ==================== ۶.۵ 🆕 منشی رسمی تلگرام (Business) ====================
+async def business_connection_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """وقتی کاربر ربات رو به‌عنوان منشی به اکانت بیزینسی وصل/قطع می‌کنه."""
+    conn: BusinessConnection = update.business_connection
+    if conn is None:
+        return
+
+    user_id = conn.user.id
+
+    if conn.is_enabled:
+        ensure_secretary_row(user_id)
+        try:
+            await context.bot.send_message(
+                chat_id=user_id,
+                text=(
+                    "✅ **منشی جارویس فعال شد!**\n\n"
+                    "از الان پیام‌هایی که بقیه به اکانتت می‌فرستن رو می‌بینم و "
+                    "می‌تونم به‌جای تو (با هوش مصنوعی) جواب بدم. 🤖\n\n"
+                    "برای تنظیمات دستور `/secretary` رو بزن یا از منو گزینه «تنظیمات منشی هوشمند» رو انتخاب کن."
+                ),
+                parse_mode="Markdown"
+            )
+        except Exception as e:
+            logger.warning(f"business_connection notify failed: {e}")
+    else:
+        logger.info(f"Business connection disabled for user {user_id}")
+
+async def business_message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """پیام‌هایی که به اکانت بیزینسی کاربر می‌رسه، اینجا پردازش می‌شه."""
+    msg = update.business_message
+    if not msg:
+        return
+
+    # آیدی صاحب اکانت رو از business_connection می‌گیریم
+    try:
+        biz_conn = await context.bot.get_business_connection(msg.business_connection_id)
+        owner_id = biz_conn.user.id
+    except Exception as e:
+        logger.error(f"get_business_connection failed: {e}")
+        return
+
+    ensure_secretary_row(owner_id)
+
+    # بررسی تنظیمات
+    if get_secretary_setting(owner_id, "enabled") == 0:
+        return
+
+    # فقط پیام‌های متنی رو پردازش می‌کنیم (می‌تونی برای عکس/ویس هم گسترش بدی)
+    text = msg.text or msg.caption
+    if not text:
+        return
+
+    ai_reply = get_secretary_setting(owner_id, "ai_reply")
+    forward_to_owner = get_secretary_setting(owner_id, "forward_to_owner")
+
+    sender_name = msg.from_user.first_name if msg.from_user else "نامشخص"
+    sender_id = msg.from_user.id if msg.from_user else "-"
+
+    # ۱) فوروارد کردن پیام به خود صاحب اکانت
+    if forward_to_owner == 1:
+        try:
+            await context.bot.send_message(
+                chat_id=owner_id,
+                text=(
+                    f"📬 **پیام جدید در منشی هوشمند:**\n"
+                    f"👤 فرستنده: {sender_name}\n"
+                    f"🆔 آیدی: `{sender_id}`\n"
+                    f"💬 متن:\n{text}"
+                ),
+                parse_mode="Markdown"
+            )
+        except Exception as e:
+            logger.warning(f"forward to owner failed: {e}")
+
+    # ۲) جواب AI به‌جای صاحب اکانت
+    if ai_reply == 1:
+        try:
+            await context.bot.send_chat_action(
+                chat_id=msg.chat.id,
+                action="typing",
+                business_connection_id=msg.business_connection_id
+            )
+            res = client_ai.chat.completions.create(
+                messages=[
+                    {"role": "system", "content": (
+                        "تو منشی هوشمند، مودب و کارآمد یک کاربر هستی. "
+                        "به پیام‌های طرف مقابل با لحن دوستانه، کوتاه و مفید جواب بده. "
+                        "اگر سوالی رو نمی‌دونی یا نیاز به تصمیم شخصی صاحب اکانت داره، "
+                        "بگو که صاحب اکانت به‌زودی جواب می‌ده."
+                    )},
+                    {"role": "user", "content": text}
+                ],
+                model="openai/gpt-oss-120b",
+            )
+            reply_text = res.choices[0].message.content
+
+            await context.bot.send_message(
+                chat_id=msg.chat.id,
+                text=reply_text,
+                business_connection_id=msg.business_connection_id
+            )
+        except Exception as e:
+            logger.error(f"Business AI reply failed: {e}")
+
+# 🆕 دستور /secretary (فقط توی چت خصوصی)
+async def secretary_settings_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    if not user:
+        return
+    if update.effective_chat.type != "private":
+        await update.message.reply_text("❌ این دستور فقط توی چت خصوصی کار می‌کنه.")
+        return
+
+    ensure_secretary_row(user.id)
+    enabled = get_secretary_setting(user.id, "enabled")
+    ai_reply = get_secretary_setting(user.id, "ai_reply")
+    forward_to_owner = get_secretary_setting(user.id, "forward_to_owner")
+
+    text = (
+        "⚙️ **تنظیمات منشی هوشمند جارویس**\n\n"
+        "وضعیت فعلی:\n"
+        f"• فعال بودن منشی: {'✅' if enabled else '❌'}\n"
+        f"• جواب خودکار با AI: {'✅' if ai_reply else '❌'}\n"
+        f"• فوروارد پیام‌ها به من: {'✅' if forward_to_owner else '❌'}\n\n"
+        "👇 روی دکمه‌ها بزن تا تغییر کنن:"
+    )
+    keyboard = [
+        [InlineKeyboardButton(f"{'🟢' if enabled else '🔴'} فعال/غیرفعال منشی", callback_data="sec_toggle_enabled")],
+        [InlineKeyboardButton(f"{'🟢' if ai_reply else '🔴'} جواب AI", callback_data="sec_toggle_ai")],
+        [InlineKeyboardButton(f"{'🟢' if forward_to_owner else '🔴'} فوروارد به من", callback_data="sec_toggle_forward")],
+    ]
+    await update.message.reply_text(
+        text, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown"
+    )
+
+async def secretary_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if not query:
+        return
+    try:
+        await query.answer()
+    except:
+        pass
+
+    user_id = query.from_user.id
+    ensure_secretary_row(user_id)
+
+    mapping = {
+        "sec_toggle_enabled": "enabled",
+        "sec_toggle_ai": "ai_reply",
+        "sec_toggle_forward": "forward_to_owner",
+    }
+    col = mapping.get(query.data)
+    if not col:
+        return
+
+    current = get_secretary_setting(user_id, col)
+    new_val = 0 if current else 1
+    set_secretary_setting(user_id, col, new_val)
+
+    # آپدیت کردن متن پیام با وضعیت جدید
+    enabled = get_secretary_setting(user_id, "enabled")
+    ai_reply = get_secretary_setting(user_id, "ai_reply")
+    forward_to_owner = get_secretary_setting(user_id, "forward_to_owner")
+
+    text = (
+        "⚙️ **تنظیمات منشی هوشمند جارویس**\n\n"
+        "وضعیت فعلی:\n"
+        f"• فعال بودن منشی: {'✅' if enabled else '❌'}\n"
+        f"• جواب خودکار با AI: {'✅' if ai_reply else '❌'}\n"
+        f"• فوروارد پیام‌ها به من: {'✅' if forward_to_owner else '❌'}\n\n"
+        "👇 روی دکمه‌ها بزن تا تغییر کنن:"
+    )
+    keyboard = [
+        [InlineKeyboardButton(f"{'🟢' if enabled else '🔴'} فعال/غیرفعال منشی", callback_data="sec_toggle_enabled")],
+        [InlineKeyboardButton(f"{'🟢' if ai_reply else '🔴'} جواب AI", callback_data="sec_toggle_ai")],
+        [InlineKeyboardButton(f"{'🟢' if forward_to_owner else '🔴'} فوروارد به من", callback_data="sec_toggle_forward")],
+    ]
+    try:
+        await query.edit_message_text(text, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown")
+    except:
+        pass
+
 # ==================== ۷. مدیریت پیام‌های گروه ====================
 async def main_message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.message
     if not msg: return
     text = msg.text.strip().lower() if msg.text else ""
-    
+
     if msg.from_user and msg.chat.type in ("group", "supergroup"):
         update_stats(msg.chat_id, msg.from_user.id)
-        
+
         if msg.text and not msg.text.startswith("/") and msg.from_user:
             try:
                 conn = sqlite3.connect(DB_PATH); c = conn.cursor()
-                c.execute("INSERT INTO group_messages (chat_id, user_name, text) VALUES (?, ?, ?)", 
+                c.execute("INSERT INTO group_messages (chat_id, user_name, text) VALUES (?, ?, ?)",
                           (msg.chat_id, msg.from_user.first_name, msg.text))
-                
-                c.execute("""DELETE FROM group_messages WHERE chat_id=? AND id NOT IN 
+
+                c.execute("""DELETE FROM group_messages WHERE chat_id=? AND id NOT IN
                              (SELECT id FROM group_messages WHERE chat_id=? ORDER BY id DESC LIMIT 100)""", (msg.chat_id, msg.chat_id))
                 conn.commit(); conn.close()
             except Exception as e:
@@ -594,7 +833,7 @@ async def main_message_handler(update: Update, context: ContextTypes.DEFAULT_TYP
         except: pass
         return
     await check_anti_link(update, context)
-    
+
     if text in ("سیک", "رفع سیک", "رفع‌سیک"): await handle_sik(update, context)
     elif text == "اخطار": await warn_user(update, context)
     elif text == "معرفی": await introduce_jarvis(update, context)
@@ -617,7 +856,7 @@ async def main_message_handler(update: Update, context: ContextTypes.DEFAULT_TYP
 def main():
     init_db()
     threading.Thread(target=run_health_server, daemon=True).start()
-    
+
     app = (
         Application.builder()
         .token(TOKEN)
@@ -628,6 +867,7 @@ def main():
         .build()
     )
 
+    # ---- هندلرهای قبلی ----
     app.add_handler(CommandHandler("start", start_private, filters=filters.ChatType.PRIVATE))
     app.add_handler(CommandHandler("ping", ping_command))
     app.add_handler(CommandHandler("testai", test_ai_command))
@@ -638,8 +878,17 @@ def main():
     app.add_handler(ChatMemberHandler(greet_new_member, ChatMemberHandler.CHAT_MEMBER))
     app.add_handler(MessageHandler(filters.ChatType.GROUPS & filters.TEXT, main_message_handler))
 
+    # ---- 🆕 هندلرهای منشی رسمی تلگرام (Business) ----
+    app.add_handler(CommandHandler("secretary", secretary_settings_command, filters=filters.ChatType.PRIVATE))
+    app.add_handler(CallbackQueryHandler(secretary_callbacks, pattern="^sec_"))
+    app.add_handler(BusinessConnectionHandler(business_connection_handler))
+    app.add_handler(MessageHandler(
+        filters.UpdateType.BUSINESS_MESSAGES & (filters.TEXT | filters.CAPTION),
+        business_message_handler
+    ))
+
     print("🤖 جارویس روشن شد...")
-    
+
     app.run_polling(
         allowed_updates=Update.ALL_TYPES,
         drop_pending_updates=True
